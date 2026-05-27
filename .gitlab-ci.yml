@@ -1,0 +1,134 @@
+# =============================================================================
+# Pipeline GitLab CI para api-admin-po-svc
+#
+# Runner: aws-mx-runner (group: distribucion). GITLAB_PAT en config.toml.
+# Rama trigger: produccion (rama protegida final). pro/Pro/prod queda como
+# intermedia sin protección; MR a produccion dispara el deploy.
+#
+# Tag de imagen: UID${YYYYMMDDHHMMSS}${CI_PIPELINE_ID}${RANDOM} — único por
+# build, trazable hasta el pipeline. Cada deploy registra nueva revisión de
+# task definition apuntando a la imagen específica (sin `:latest`).
+# =============================================================================
+
+stages:
+  - build_and_push
+  - deploy
+
+variables:
+  GIT_STRATEGY: none
+  AWS_DEFAULT_REGION: mx-central-1
+  ECR_REGISTRY: 111315405458.dkr.ecr.mx-central-1.amazonaws.com
+  ECR_REPO: api-admin-po-svc
+  ECS_CLUSTER: logis-xpress-distribucion-cluster
+  ECS_SERVICE: logis-xpress-api-admin-po-svc-mx-service
+  ECS_TASK_FAMILY: logis-xpress-api-admin-po-svc-mx-task
+  REPO_URL_BASE: "192.168.100.64/distribucion/portal-operaciones/back-end/api-admin-po-svc.git"
+
+build_and_push:
+  stage: build_and_push
+  tags: [aws-mx-runner]
+  only:
+    - produccion
+  script:
+    - echo ">>> Clone manual con PAT"
+    - rm -rf src
+    - git clone "http://oauth2:${GITLAB_PAT}@${REPO_URL_BASE}" src
+    - cd src
+    - git checkout "${CI_COMMIT_SHA}"
+
+    - echo ">>> Build Maven (skip tests)"
+    - sed -i 's/\r//' mvnw 2>/dev/null || true
+    - chmod +x mvnw
+    - ./mvnw -DskipTests clean package -B
+
+    - echo ">>> Generar tag UID único"
+    - export IMAGE_TAG="UID$(date -u +%Y%m%d%H%M%S)${CI_PIPELINE_ID}${RANDOM}"
+    - echo "Tag generado ${IMAGE_TAG}"
+    - echo "IMAGE_TAG=${IMAGE_TAG}" > ../build.env
+
+    - echo ">>> ECR login + docker build + push"
+    - aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+    - docker build --platform=linux/amd64 --build-arg JAR_FILE=target/api-admin-po-svc*.jar  -t ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG} .
+    - docker push ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}
+    - docker rmi ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG} || true
+    - echo ">>> Push completado ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
+  artifacts:
+    reports:
+      dotenv: build.env
+
+deploy:
+  stage: deploy
+  tags: [aws-mx-runner]
+  only:
+    - produccion
+  needs:
+    - job: build_and_push
+      artifacts: true
+  script:
+    - echo ">>> IMAGE_TAG=${IMAGE_TAG}"
+    - echo ">>> Registrar nueva task definition revision con imagen ${ECR_REPO}:${IMAGE_TAG}"
+    - |
+      NEW_IMAGE="${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
+      aws ecs describe-task-definition --region ${AWS_DEFAULT_REGION} --task-definition ${ECS_TASK_FAMILY} > /tmp/current-td-${IMAGE_TAG}.json
+      python3 -c "
+      import json
+      with open('/tmp/current-td-${IMAGE_TAG}.json') as f:
+          data = json.load(f)['taskDefinition']
+      data['containerDefinitions'][0]['image'] = '${NEW_IMAGE}'
+      for k in ['taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy']:
+          data.pop(k, None)
+      with open('/tmp/new-td-${IMAGE_TAG}.json', 'w') as f:
+          json.dump(data, f)
+      "
+      NEW_TD_ARN=$(aws ecs register-task-definition --region ${AWS_DEFAULT_REGION} \
+        --cli-input-json file:///tmp/new-td-${IMAGE_TAG}.json \
+        --query 'taskDefinition.taskDefinitionArn' --output text)
+      rm -f /tmp/current-td-${IMAGE_TAG}.json /tmp/new-td-${IMAGE_TAG}.json
+      echo "Nueva revisión ${NEW_TD_ARN}"
+      echo ">>> Update-service apuntando a la nueva revisión"
+      aws ecs update-service --region ${AWS_DEFAULT_REGION} \
+        --cluster ${ECS_CLUSTER} --service ${ECS_SERVICE} \
+        --task-definition "${NEW_TD_ARN}" \
+        --query 'service.deployments[0].rolloutState' --output text
+    - echo ">>> Esperando services-stable (timeout 10 min)"
+    - aws ecs wait services-stable --cluster ${ECS_CLUSTER} --services ${ECS_SERVICE} --region ${AWS_DEFAULT_REGION}
+    - echo ">>> Deploy completado de ${ECS_SERVICE} con tag ${IMAGE_TAG}"
+
+# -----------------------------------------------------------------------------
+# rollback (manual): revierte el ECS service a una task definition anterior.
+# Uso: en GitLab UI → Pipelines → ▶ "rollback" → completa la variable REVISION
+# con el número de revision a la que quieres volver (ej. 5).
+# Listar revisions: `aws ecs list-task-definitions --family-prefix ${ECS_TASK_FAMILY}`
+# -----------------------------------------------------------------------------
+rollback:
+  stage: deploy
+  tags: [aws-mx-runner]
+  when: manual
+  only:
+    - produccion
+  variables:
+    REVISION: ""
+  script:
+    - if [ -z "${REVISION}" ]; then echo "❌ Falta variable REVISION (número de task definition revision, ej. 5)"; exit 1; fi
+    - TD_ARN="arn:aws:ecs:${AWS_DEFAULT_REGION}:111315405458:task-definition/${ECS_TASK_FAMILY}:${REVISION}"
+    - echo ">>> Verificando que existe ${TD_ARN}"
+    - aws ecs describe-task-definition --region ${AWS_DEFAULT_REGION} --task-definition ${TD_ARN} --query "taskDefinition.[family,revision,containerDefinitions[0].image]" --output text
+    - echo ">>> Rollback ECS service ${ECS_SERVICE} → ${TD_ARN}"
+    - aws ecs update-service --region ${AWS_DEFAULT_REGION} --cluster ${ECS_CLUSTER} --service ${ECS_SERVICE} --task-definition ${TD_ARN} --query "service.deployments[0].rolloutState" --output text
+    - echo ">>> Polling rollout state cada 20s"
+    - |
+      MAX_ATTEMPTS=45
+      attempt=0
+      while [ $attempt -lt $MAX_ATTEMPTS ]; do
+        attempt=$((attempt + 1))
+        STATE=$(aws ecs describe-services --region ${AWS_DEFAULT_REGION} --cluster ${ECS_CLUSTER} --services ${ECS_SERVICE} --query "services[0].[deployments[0].rolloutState,runningCount,desiredCount,deployments[0].failedTasks]" --output text)
+        echo "[$(date +%H:%M:%S)] attempt=${attempt}/${MAX_ATTEMPTS}  ${STATE}"
+        ROLLOUT=$(echo "$STATE" | awk "{print \$1}")
+        case "$ROLLOUT" in
+          COMPLETED) echo ">>> ✅ Rollback completado a revision ${REVISION}"; exit 0 ;;
+          FAILED) echo ">>> ❌ Rollback FAILED"; exit 1 ;;
+        esac
+        sleep 20
+      done
+      echo ">>> ⚠️ Timeout 15 min"; exit 1
+
